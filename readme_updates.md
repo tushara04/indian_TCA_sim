@@ -48,3 +48,10 @@ probability:
 
 4. red light
 no behavioral change (like speed up if it's close to red light so that they are not stuck, or drive in yellow light)
+
+---
+changes as of 1st dec:
+1. new obstacle type "nervous_crossing": pedestrians arrive anywhere along the pavement and wait; once enough of them are standing close together (group_min within gather_radius cells) that crowd crosses together as a block. no fixed crossing spot, many crowds can cross at once (see FEATURES.md)
+2. accidents for every obstacle type: a distracted driver may not brake and crashes; the wreck and a plus-shaped zone around it block traffic until it clears. cars blocked by a wreck always change lane if a safe gap exists (probability 1, hardcoded)
+3. everything is off by default (distraction = 0), results are identical to before when off
+4. requirements.txt: pinned Mesa < 2 (Mesa 3 removed ModularServer and UserSettableParameter)
