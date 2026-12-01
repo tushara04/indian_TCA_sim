@@ -413,6 +413,8 @@ class PedGroup:
         self.timer = 0
         self.obs = []                                # the ObstacleAgents currently on the road
         self.accident = None
+        self.stuck = 0                               # steps in a row it has been unable to step on
+        self.tolerance = 1.0                         # multiplies the speed limit of rule 2 (grows with impatience and crowd size)
 
     def xs(self):
         return [(self.x0 + i) % self.model.width for i in range(self.n)]
@@ -452,6 +454,13 @@ class NaSchTraffic(Model):
                                       #   stop checking traffic speed, because they are fed up)
                  speed_rule=True,     # only step out if the nearest approaching vehicle is slow
                  group_cap=8,         # biggest crowd that can wait at a kerb
+                 ped_squeeze=8,       # a block on the road that cannot move on for this many steps slips between the
+                                      #   stopped vehicles and is across (0 = off: blocks wait for as long as it takes)
+                 ped_shift=3,         # on the road, a block looks up to this many cells sideways for a gap (only if ped_squeeze > 0)
+                 gradual_impatience=True,  # the longer the first pedestrian has waited, the smaller the crowd they
+                                      #   need and the faster the traffic they will accept (False = hard deadline only)
+                 crowd_boost=0.25,    # each extra pedestrian in the crowd raises the accepted traffic speed by this
+                                      #   fraction (0 = off); capped at 2.5x, after Faria et al. (1.5-2.5x)
                  # --- accidents (work with every obstacle type) ---
                  distraction=0.0,     # chance per step that a driver does not brake
                  accident_duration=60,  # steps until a crash site clears
@@ -501,6 +510,11 @@ class NaSchTraffic(Model):
         self.ped_patience = ped_patience
         self.speed_rule = speed_rule
         self.group_cap = group_cap
+        self.ped_squeeze = ped_squeeze
+        self.ped_shift = ped_shift
+        self.squeezed = 0               # pedestrians who slipped through stopped traffic
+        self.gradual_impatience = gradual_impatience
+        self.crowd_boost = crowd_boost
         self.kerbs = {"lane 0": [0], "last lane": [1]}.get(nervous_from, [0, 1])   # "both" -> [0, 1]
         self.waiting = [[], []]         # [x, arrival step] of pedestrians waiting at kerb 0 and kerb 1
         self.groups = []                # the groups crossing right now (any number, anywhere)
@@ -678,18 +692,32 @@ class NaSchTraffic(Model):
 
     def try_enter(self, g, lane):
         """Can group g step into `lane` right now? If yes, move it there."""
-        cells = [(x, lane) for x in g.xs()]
-        # rule 1: the whole group needs free cells side by side in that lane
-        if not all(self.grid.is_cell_empty(c) for c in cells):
+        # Already on the road? Then the block may also slide a few cells sideways to find a gap.
+        shifts = [0]
+        if self.ped_squeeze > 0 and g.lane is not None:
+            for s in range(1, self.ped_shift + 1):
+                shifts += [s, -s]
+        chosen = None
+        for s in shifts:
+            xs = [(x + s) % self.width for x in g.xs()]
+            cells = [(x, lane) for x in xs]
+            # rule 1: the whole group needs free cells side by side in that lane
+            if not all(self.grid.is_cell_empty(c) for c in cells):
+                continue
+            # rule 2: the nearest approaching vehicle must be slow enough. The more lanes still to
+            # cross, the slower it must be:  speed < tolerance * v_max / (lanes left to cross).
+            # Nobody checks this once they are desperate (patience ran out).
+            if self.speed_rule and not g.desperate:
+                lanes_left = (self.lanes - lane) if g.dir == 1 else (lane + 1)
+                fastest = max(self.approach_speed(x, lane) for x in xs)
+                if fastest >= g.tolerance * self.general_max_speed / lanes_left:
+                    continue
+            chosen = (s, cells)
+            break
+        if chosen is None:
             return False
-        # rule 2: the nearest approaching vehicle must be slow enough. The more lanes still to
-        # cross, the slower it must be:  speed < v_max / (lanes left to cross).  Nobody checks
-        # this once they are desperate (patience ran out).
-        if self.speed_rule and not g.desperate:
-            lanes_left = (self.lanes - lane) if g.dir == 1 else (lane + 1)
-            fastest = max(self.approach_speed(x, lane) for x in g.xs())
-            if fastest >= self.general_max_speed / lanes_left:
-                return False
+        g.x0 = (g.x0 + chosen[0]) % self.width
+        cells = chosen[1]
         for o in g.obs:                              # leave the lane they were in
             self.grid.remove_agent(o)
         g.obs = []
@@ -723,8 +751,13 @@ class NaSchTraffic(Model):
             nxt = g.lane + g.dir
             if nxt < 0 or nxt >= self.lanes:         # made it across
                 g.remove(hit=False)
-            else:
-                self.try_enter(g, nxt)               # if not possible they wait where they are
+            elif self.try_enter(g, nxt):
+                g.stuck = 0
+            elif self.ped_squeeze > 0:               # could not move on: after a while they slip between the
+                g.stuck += 1                         # stopped vehicles instead of standing there for ever
+                if g.stuck >= self.ped_squeeze:
+                    self.squeezed += g.n
+                    g.remove(hit=False)
 
         # 3. has a crowd gathered somewhere that feels confident (or lost patience)?
         #    Whoever has waited longest is looked at first; their crowd is everybody within
@@ -737,11 +770,22 @@ class NaSchTraffic(Model):
                                 if abs(self.offset(q[0], p[0])) <= self.gather_radius),
                                key=lambda q: (abs(self.offset(q[0], p[0])), q[1]))[:self.group_cap]
                 n = len(crowd)
-                desperate = steps - p[1] >= self.ped_patience
-                if n >= self.group_min or desperate:
+                wait = steps - p[1]
+                desperate = wait >= self.ped_patience
+                need = self.group_min
+                tol = 1.0
+                if self.gradual_impatience:
+                    # every ped_patience/group_min steps of waiting, one fewer companion is needed,
+                    # and the traffic speed they will accept grows linearly up to 2x at the deadline
+                    need = max(1, self.group_min - int(wait * self.group_min / self.ped_patience))
+                    tol += wait / self.ped_patience
+                if self.crowd_boost > 0:
+                    tol *= min(1 + self.crowd_boost * (n - 1), 2.5)    # safety in numbers
+                if n >= need or desperate:
                     # they cross side by side as a block, centred on where the crowd was standing
                     centre = (p[0] + round(sum(self.offset(q[0], p[0]) for q in crowd) / n)) % self.width
                     g = PedGroup(self, n, kerb, desperate, centre - n // 2)
+                    g.tolerance = tol
                     if self.try_enter(g, g.start):
                         self.groups.append(g)
                         for q in crowd:

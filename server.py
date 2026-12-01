@@ -137,6 +137,10 @@ model_params = {
     "group_min": UserSettableParameter("slider", "Nervous: crowd needed to feel confident", 3, 1, 8, 1),
     "ped_patience": UserSettableParameter("slider", "Nervous: patience (steps, then cross anyway)", 80, 10, 400, 10),
     "speed_rule": UserSettableParameter("checkbox", "Nervous: wait for slow traffic (v < vmax / lanes left)", True),
+    "ped_squeeze": UserSettableParameter("slider", "Nervous: max steps stuck on the road (0 = no limit)", 8, 0, 40, 1),
+    "ped_shift": UserSettableParameter("slider", "Nervous: sidestep to find a gap (cells)", 3, 0, 8, 1),
+    "gradual_impatience": UserSettableParameter("checkbox", "Nervous: impatience grows (need fewer people, accept faster traffic)", True),
+    "crowd_boost": UserSettableParameter("slider", "Nervous: safety in numbers (speed bonus per extra person)", 0.25, 0.0, 0.5, 0.05),
     # traffic light (single event)
     "light_x": UserSettableParameter("slider", "Light: position", 30, 0, 59, 1),
     "red_start_step": UserSettableParameter("slider", "Light: red starts at step", 40, 1, 250, 1),

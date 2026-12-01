@@ -282,7 +282,7 @@ PARAM_FILTER_JS = """
     crossing: ["crossing_from", "crossing_dwell", "crossing_gap"],
     traffic_light: ["light_x", "red_start_step", "red_duration"],
     nervous_crossing: ["nervous_from", "crossing_dwell", "ped_arrival", "gather_radius",
-                       "group_min", "ped_patience", "speed_rule"]
+                       "group_min", "ped_patience", "speed_rule", "gradual_impatience", "crowd_boost", "ped_squeeze", "ped_shift"]
   };
   var ALL_KEYS = [].concat(GROUPS.fixed, GROUPS.crossing, GROUPS.traffic_light, GROUPS.nervous_crossing);
   var currentMode = "none";

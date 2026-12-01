@@ -34,3 +34,18 @@ Both features are off by default, so the model behaves exactly as before until y
   gap exists; all other cars still use the normal lane-change probability.
 - distraction = 0 means no accidents. Around 0.003 gives a few per 1000 steps; 0.01 gives many
   (dense traffic crashes more).
+
+## Gradual impatience and safety in numbers (nervous pedestrians)
+- `gradual_impatience` (default on): the longest-waiting pedestrian at a kerb needs one companion fewer every
+  `ped_patience / group_min` steps, and the traffic speed they accept rises linearly to 2x the base limit at the
+  deadline. After `ped_patience` steps they still cross anyway (skipping the speed rule), as before.
+- `crowd_boost` (default 0.25): every extra person in the crowd raises the accepted traffic speed by this fraction,
+  capped at 2.5x (inspired by Faria et al. 2010, who found 1.5-2.5x higher crossing likelihood next to a crosser).
+- Accepted speed = tolerance x v_max / lanes_left, tolerance = (1 + wait/patience) x min(1 + boost(n-1), 2.5).
+- Both off (`gradual_impatience=False`, `crowd_boost=0`) reproduces the previous behaviour exactly.
+
+## No gridlock on the road (nervous pedestrians)
+- `ped_shift` (default 3): a block already on the road looks up to this many cells sideways for a gap in the next lane.
+- `ped_squeeze` (default 8): a block that cannot move on for this many steps slips between the stopped vehicles and
+  counts as across (`model.squeezed`). Without it, blocks from opposite kerbs could deadlock in the middle lanes and
+  sit on the road for ever (60+ pedestrians on a 5-lane road). `ped_squeeze=0` restores the old behaviour exactly.
