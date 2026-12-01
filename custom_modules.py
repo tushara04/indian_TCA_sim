@@ -223,14 +223,68 @@ class FundamentalPlot(VisualizationElement):
         mean_v = sum(recent) / len(recent) if recent else 0
         return {"density": density, "flow": density * mean_v, "t": model.schedule.steps}
 
+# 4. strip beside the road showing pedestrians waiting on the pavement
+KERB_JS = """
+var KerbModule = function(W, H, KERB) {
+  var c = document.createElement("canvas"); c.width = W; c.height = H;
+  c.style.display = "block"; mount(c);
+  var ctx = c.getContext("2d");
+  function draw(d) {
+    c.style.display = (d && d.hidden) ? "none" : "block";     // only used by nervous_crossing
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = "#EEE8D5"; ctx.fillRect(0, 0, W, H);          // pavement
+    ctx.fillStyle = "#555"; ctx.font = "11px sans-serif"; ctx.textAlign = "left";
+    ctx.fillText(d ? d.label : "pavement", 4, 12);
+    if (!d || d.hidden) return;
+    var cw = W / d.width, stack = {};
+    d.xs.forEach(function(x) {                       // each pedestrian stands at their own x
+      var k = stack[x] = (stack[x] || 0) + 1;        // two at the same x stand side by side
+      var px = (x + 0.5) * cw + (k - 1) * 11;
+      ctx.fillStyle = "#1E88E5"; ctx.beginPath(); ctx.arc(px, H - 18, 5, 0, 6.283); ctx.fill();
+      ctx.fillRect(px - 3, H - 13, 6, 7);
+    });
+    ctx.fillStyle = "#0D47A1"; ctx.font = "bold 12px sans-serif"; ctx.textAlign = "right";
+    ctx.fillText(d.xs.length + " waiting (cross when " + d.need + "+ stand within " + d.radius + " cells)", W - 6, 12);
+  }
+  this.render = function(d) { draw(d); };
+  this.reset = function() { draw(null); };
+  draw(null);
+};
+"""
+
+
+class KerbStrip(VisualizationElement):
+    """Pavement strip drawn above (kerb 1 = last-lane side) or below (kerb 0 = lane 0 side) the road."""
+    package_includes = []
+    local_includes = []
+
+    def __init__(self, kerb=0, w=600, h=40):
+        self.kerb = kerb
+        self.js_code = (HELPER + KERB_JS + "elements.push(new KerbModule(%d,%d,%d));" % (w, h, kerb))
+
+    def render(self, model):
+        if model.obstacle_type != "nervous_crossing" or self.kerb not in model.kerbs:
+            return {"hidden": True}
+        name = "Pavement, lane 0 side" if self.kerb == 0 else "Pavement, last-lane side"
+        return {
+            "width": model.width,
+            "need": model.group_min,
+            "radius": model.gather_radius,
+            "label": name,
+            "xs": [int(p[0]) for p in model.waiting[self.kerb]],
+        }
+
+
 PARAM_FILTER_JS = """
 (function() {
   var GROUPS = {
     fixed: ["obstacle_lane", "obstacle_x", "obstacle_length"],
     crossing: ["crossing_from", "crossing_dwell", "crossing_gap"],
-    traffic_light: ["light_x", "red_start_step", "red_duration"]
+    traffic_light: ["light_x", "red_start_step", "red_duration"],
+    nervous_crossing: ["nervous_from", "crossing_dwell", "ped_arrival", "gather_radius",
+                       "group_min", "ped_patience", "speed_rule", "gradual_impatience", "crowd_boost", "ped_squeeze", "ped_shift"]
   };
-  var ALL_KEYS = [].concat(GROUPS.fixed, GROUPS.crossing, GROUPS.traffic_light);
+  var ALL_KEYS = [].concat(GROUPS.fixed, GROUPS.crossing, GROUPS.traffic_light, GROUPS.nervous_crossing);
   var currentMode = "none";
 
   function findRow(key) {
