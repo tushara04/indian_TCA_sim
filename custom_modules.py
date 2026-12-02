@@ -56,33 +56,38 @@ var LineModule = function(W, H) {
 };
 """
 
-# 2. space-time diagram
+# 2. space-time diagram (one per sub-lane; vehicles drawn as their full length)
 SPACETIME_JS = """
 var SpaceTimeModule = function(W, H, TITLE) {
   var c = document.createElement("canvas"); c.width = W; c.height = H;
   c.style.border = "1px solid #ccc"; mount(c);
-  var ctx = c.getContext("2d"), rows = [], tick = 0, N = 60, VMAX = 4, MAXR = 100;
+  var ctx = c.getContext("2d"), rows = [], tick = 0, N = 2000, VMAX = 50, MAXR = 100;
   var pw = W - PL - PR, ph = H - PT - PB;
+  function span(start, len, i, cw, rh) {          // draw [start, start+len) with wrap-around
+    start = ((start % N) + N) % N;
+    while (len > 0) {
+      var run = Math.min(len, N - start);
+      ctx.fillRect(PL + start * cw, PT + i * rh, Math.max(1, run * cw), Math.max(1, rh));
+      len -= run; start = 0;
+    }
+  }
   function draw() {
     var t0 = tick - rows.length;
-    drawAxes(ctx, W, H, "Position (cell)", "Time step (downwards)",
+    drawAxes(ctx, W, H, "Position (cell, 0.5 m)", "Time step (s, downwards)",
              TITLE + " (colour = speed)", [0, N, 0], [t0 + MAXR, t0, 0]);
     var cw = pw / N, rh = ph / MAXR;
     rows.forEach(function(row, i) {
-      row.obs.forEach(function(x) {
-        ctx.fillStyle = "#000";
-        ctx.fillRect(PL + x * cw, PT + i * rh, Math.max(1, cw), Math.max(1, rh));
-      });
-      row.cars.forEach(function(car) {
-        var hue = 120 * car[1] / Math.max(1, VMAX);
-        ctx.fillStyle = "hsl(" + hue + ",90%,42%)";
-        ctx.fillRect(PL + car[0] * cw, PT + i * rh, Math.max(1, cw), Math.max(1, rh));
+      ctx.fillStyle = "#000";
+      row.obs.forEach(function(x) { span(x, 1, i, cw, rh); });
+      row.veh.forEach(function(v) {             // v = [rear, length, speed]
+        ctx.fillStyle = "hsl(" + (120 * v[2] / Math.max(1, VMAX)) + ",90%,42%)";
+        span(v[0], v[1], i, cw, rh);
       });
     });
   }
   this.render = function(d) {
     N = d.width; VMAX = d.vmax; tick++;
-    rows.push({cars: d.cars, obs: d.obstacles});
+    rows.push({veh: d.vehicles, obs: d.obstacles});
     if (rows.length > MAXR) rows.shift();
     draw();
   };
@@ -91,7 +96,7 @@ var SpaceTimeModule = function(W, H, TITLE) {
 };
 """
 
-# 3. flow vs density (builds up across resets)
+# 3. flow vs occupancy (builds up across resets)
 FUNDAMENTAL_JS = """
 var FundamentalModule = function(W, H) {
   var c = document.createElement("canvas"); c.width = W; c.height = H;
@@ -100,15 +105,15 @@ var FundamentalModule = function(W, H) {
   var pw = W - PL - PR, ph = H - PT - PB;
   function dot(p, color) {
     ctx.fillStyle = color; ctx.beginPath();
-    ctx.arc(PL + p.density * pw, PT + (1 - p.flow / ymax) * ph, 4, 0, 6.283); ctx.fill();
+    ctx.arc(PL + p.occupancy * pw, PT + (1 - p.flow / ymax) * ph, 4, 0, 6.283); ctx.fill();
   }
   var ymax = 1;
   function draw() {
     var m = Math.max.apply(null, pts.map(function(p) { return p.flow; })
                            .concat([last ? last.flow : 0, 0.1]));
     ymax = Math.ceil(m * 12) / 10;
-    drawAxes(ctx, W, H, "Density (cars per cell)", "Flow (cars per step)",
-             "Flow vs density",
+    drawAxes(ctx, W, H, "Occupancy (fraction of road cells covered)", "Flow (cells/s per sub-lane)",
+             "Flow vs occupancy (Mallikarjuna & Rao eqs. 2-3)",
              [0, 1, 2], [0, ymax, 2]);
     pts.forEach(function(p) { dot(p, "#1f77b4"); });
     if (last) dot(last, "#d62728");   // red = current run
@@ -141,17 +146,18 @@ class SpaceTimePlot(VisualizationElement):
     def __init__(self, lane=0, w=600, h=300):
         self.lane = lane
         self.js_code = (HELPER + SPACETIME_JS +
-            'elements.push(new SpaceTimeModule(%d,%d,"Space-time, lane %d"));' % (w, h, lane))
+            'elements.push(new SpaceTimeModule(%d,%d,"Space-time, sub-lane %d"));' % (w, h, lane))
 
     def render(self, model):
         return {
             "width": model.width,
-            "vmax": model.general_max_speed,
-            "cars": [[int(a.pos[0]), int(a.speed)]
-                     for a in model.schedule.agents if a.pos[1] == self.lane],
-            "obstacles": [int(o.pos[0]) for o in model.active_obstacles()
-                          if o.pos[1] == self.lane],
+            "vmax": model.max_vmax,
+            "vehicles": [[int(a.rear), int(a.length), int(a.speed)]
+                         for a in model.schedule.agents if self.lane in a.lanes],
+            "obstacles": [int(o.pos[0]) + i for o in model.active_obstacles()
+                          if o.pos[1] == self.lane for i in range(o.length)],
         }
+
 
 class FundamentalPlot(VisualizationElement):
     package_includes = []
@@ -161,7 +167,73 @@ class FundamentalPlot(VisualizationElement):
         self.js_code = HELPER + FUNDAMENTAL_JS + "elements.push(new FundamentalModule(%d,%d));" % (w, h)
 
     def render(self, model):
-        density = model.vehicle_quantity / (model.width * model.lanes)
-        recent = model.averages[-50:]
-        mean_v = sum(recent) / len(recent) if recent else 0
-        return {"density": density, "flow": density * mean_v, "t": model.schedule.steps}
+        recent = model.flows[-50:]
+        flow = sum(recent) / len(recent) if recent else 0
+        return {"occupancy": model.occupancy, "flow": flow, "t": model.schedule.steps}
+
+
+# 4. bird's-eye road view: the ring is cut into SEG strips stacked top to bottom
+ROAD_JS = """
+var RoadModule = function(W, SEG) {
+  var LANE_PX = 10, GAP = 22, LEFT = 70;
+  var c = document.createElement("canvas"); c.width = W; c.height = SEG * (5 * LANE_PX + GAP) + 10;
+  c.style.border = "1px solid #ccc"; mount(c);
+  var ctx = c.getContext("2d");
+  this.render = function(d) {
+    var N = d.width, L = d.lanes, segLen = Math.ceil(N / SEG);
+    var stripH = L * LANE_PX, cw = (W - LEFT - 10) / segLen;
+    c.height = SEG * (stripH + GAP) + 10;
+    ctx.clearRect(0, 0, W, c.height);
+    ctx.font = "11px sans-serif"; ctx.textAlign = "right";
+    for (var s = 0; s < SEG; s++) {               // empty road strips
+      var top = 10 + s * (stripH + GAP);
+      ctx.fillStyle = "#eee"; ctx.fillRect(LEFT, top, segLen * cw, stripH);
+      ctx.strokeStyle = "#fff";
+      for (var l = 1; l < L; l++) {
+        ctx.beginPath(); ctx.moveTo(LEFT, top + l * LANE_PX); ctx.lineTo(LEFT + segLen * cw, top + l * LANE_PX); ctx.stroke();
+      }
+      ctx.fillStyle = "#000";
+      ctx.fillText((s * segLen * d.cell_m) + "-" + ((s + 1) * segLen * d.cell_m) + " m", LEFT - 6, top + stripH / 2 + 4);
+    }
+    function span(start, len, y, w, fill, stroke) {   // split at strip edges and wrap
+      start = ((start % N) + N) % N;
+      while (len > 0) {
+        var s = Math.floor(start / segLen), off = start - s * segLen;
+        var run = Math.min(len, segLen - off, N - start);
+        var x = LEFT + off * cw, top = 10 + s * (stripH + GAP) + y * LANE_PX;
+        ctx.fillStyle = fill; ctx.fillRect(x, top + 1, Math.max(1, run * cw), w * LANE_PX - 2);
+        if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = 1.5;
+                      ctx.strokeRect(x, top + 1, Math.max(1, run * cw), w * LANE_PX - 2); ctx.lineWidth = 1; }
+        len -= run; start = (start + run) % N;
+      }
+    }
+    d.obstacles.forEach(function(o) { span(o[0], o[2], o[1], 1, "#000", null); });
+    d.vehicles.forEach(function(v) {   // [rear, lane, length, width, colour, speed]
+      span(v[0], v[2], v[1], v[3], v[4], v[5] === 0 ? "#FF0000" : null);
+    });
+  };
+  this.reset = function() { ctx.clearRect(0, 0, W, c.height); };
+};
+"""
+
+TYPE_COLORS = {"car": "#1f77b4", "bus": "#ff7f0e", "truck": "#8c564b",
+               "auto": "#2ca02c", "tw": "#9467bd"}
+
+
+class RoadView(VisualizationElement):
+    package_includes = []
+    local_includes = []
+
+    def __init__(self, w=1000, segments=4):
+        self.js_code = HELPER + ROAD_JS + "elements.push(new RoadModule(%d,%d));" % (w, segments)
+
+    def render(self, model):
+        from model import CELL_LENGTH_M
+        return {
+            "width": model.width,
+            "lanes": model.lanes,
+            "cell_m": CELL_LENGTH_M,
+            "vehicles": [[int(a.rear), int(a.pos[1]), a.length, a.width,
+                          TYPE_COLORS[a.vtype], int(a.speed)] for a in model.schedule.agents],
+            "obstacles": [[int(o.pos[0]), int(o.pos[1]), o.length] for o in model.active_obstacles()],
+        }

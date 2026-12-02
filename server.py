@@ -1,119 +1,100 @@
 from mesa.visualization.ModularVisualization import ModularServer
-from mesa.visualization.modules import CanvasGrid, TextElement
+from mesa.visualization.modules import TextElement
 from mesa.visualization.UserParam import UserSettableParameter
 
-from model import NaSchTraffic, ObstacleAgent
-from custom_modules import AvgSpeedPlot, SpaceTimePlot, FundamentalPlot
+from model import NaSchTraffic, COMPOSITIONS, VEHICLE_TYPES, CELL_LENGTH_M, CELL_WIDTH_M
+from custom_modules import AvgSpeedPlot, SpaceTimePlot, FundamentalPlot, RoadView, TYPE_COLORS
 
-# Define some colours for later use
-# Red
-STOPPED_COLOR = ["#FF0000", "#FF9999"]
-# Orange
-SLOW_COLOR = ["#FFAB00", "#FFCB62"]
-# Green
-FAST_COLOR = ["#2BCB00", "#8EE484"]
+SUB_LANES = 5           # 7 m road / 1.4 m cells
+ROAD_CELLS = 2000       # 1 km / 0.5 m cells
+CANVAS_W = 1000
+
+TYPE_NAMES = {"car": "Car", "bus": "Bus", "truck": "Truck", "auto": "Auto (3-wheeler)", "tw": "Two-wheeler"}
 
 
 class AgentElement(TextElement):
-    """
-    Display text for the average speed of the agents.
-    """
+    """Vehicle count and average speed."""
 
     def __init__(self):
         pass
 
     def render(self, model):
-        text_1 = "Number of agents: " + str(model.schedule.get_agent_count()) + "   "
-        text_2 = "Average Speed " + str(model.average_speed) + "   "
-        return text_1 + text_2
+        v = model.average_speed
+        kmh = v * CELL_LENGTH_M * 3.6
+        placed = "Vehicles: %d" % model.vehicle_quantity
+        if model.vehicle_quantity < model.requested_quantity:
+            placed += " (only %d of %d fitted on the road)" % (model.vehicle_quantity, model.requested_quantity)
+        return "%s &nbsp; Average speed: %.1f cells/s (%.0f km/h) &nbsp; Occupancy: %.1f%%" % (
+            placed, v, kmh, 100 * model.occupancy)
+
 
 class LegendElement(TextElement):
-    """Colour legend that updates with the max-speed slider."""
+    """Colour key for vehicle types, with how many of each are on the road."""
 
     def __init__(self):
         pass
 
     def render(self, model):
-        half = int(model.general_max_speed / 2)
-        vmax = model.general_max_speed
+        counts = {}
+        for a in model.schedule.agents:
+            counts[a.vtype] = counts.get(a.vtype, 0) + 1
 
         def item(color, label):
-            return (
-                '<span style="display:inline-block;width:12px;height:12px;'
-                'border-radius:50%%;background:%s;margin:0 4px 0 12px;'
-                'vertical-align:middle;"></span>%s' % (color, label)
-            )
+            return ('<span style="display:inline-block;width:12px;height:12px;'
+                    'background:%s;margin:0 4px 0 12px;vertical-align:middle;"></span>%s' % (color, label))
 
-        slow = "speed 1" if half <= 1 else "speed 1&ndash;%d" % half
-        fast = "speed %d" % vmax if half + 1 == vmax else "speed %d&ndash;%d" % (half + 1, vmax)
+        parts = ["<b>Legend:</b>"]
+        for t, spec in VEHICLE_TYPES.items():
+            if t in counts:
+                parts.append(item(TYPE_COLORS[t], "%s %dx%d cells (%d)" % (
+                    TYPE_NAMES[t], spec["length"], spec["width"], counts[t])))
+        parts.append(item("#000", "Obstacle"))
+        parts.append(' &nbsp; <span style="border:2px solid #FF0000;padding:0 4px;">red outline</span> = stopped')
+        parts.append("<br><small>1 cell = %.1f m long x %.1f m wide; %d sub-lanes; 1 step = 1 s</small>"
+                     % (CELL_LENGTH_M, CELL_WIDTH_M, model.lanes))
+        return "".join(parts)
 
-        return (
-            "<b>Legend:</b>"
-            + item("#FF0000", "Stopped (speed 0)")
-            + item("#FFAB00", "Slow (%s)" % slow)
-            + item("#2BCB00", "Fast (%s)" % fast)
-        )
-
-def vehicle_draw(agent):
-    if agent is None:
-        return
-    if isinstance(agent, ObstacleAgent):
-        color = "#000000" if agent.kind == "fixed" else "#6A0DAD"   # black / purple
-        return {"Shape": "rect", "w": 1, "h": 1, "Filled": "true",
-                "Layer": 0, "Color": color}
-
-    portrayal = {"Shape": "circle", "r": 0.5, "Filled": "true", "Layer": 0}
-    if agent.speed == 0:
-        color = STOPPED_COLOR
-    elif agent.speed > int(agent.max_speed / 2):
-        color = FAST_COLOR
-    else:
-        color = SLOW_COLOR
-    portrayal["Color"] = color
-    return portrayal
-
-LANES = 5
-CANVAS_W = 1000
 
 # define the elements of the visualisation
+road_element = RoadView(w=CANVAS_W, segments=4)
 agent_element = AgentElement()
-canvas_element = CanvasGrid(vehicle_draw, 60, LANES, CANVAS_W, 20 * LANES)
 legend_element = LegendElement()
 speed_chart = AvgSpeedPlot(w=CANVAS_W, h=250)
-spacetime_plots = [SpaceTimePlot(lane=l, w=CANVAS_W, h=250) for l in range(LANES)]
+spacetime_plots = [SpaceTimePlot(lane=l, w=CANVAS_W, h=250) for l in range(SUB_LANES)]
 fundamental_plot = FundamentalPlot(w=CANVAS_W, h=320)
+
 # define the parameters of the model
 model_params = {
-    "height": LANES,
-    "width": 60,
-    "vehicle_quantity": UserSettableParameter("slider", "Vehicle Quantity", 10, 1, 60 * LANES - 1, 1),
-    "general_max_speed": UserSettableParameter("slider", "Max speed", 4, 1, 6, 1),
-    "slow_prob": UserSettableParameter("slider", "Slowdown probability", 0.3, 0.0, 1.0, 0.05),
-    "change_prob": UserSettableParameter("slider", "Lane-change probability", 1.0, 0.0, 1.0, 0.1),
+    "height": SUB_LANES,
+    "width": ROAD_CELLS,
+    "composition": UserSettableParameter("choice", "Traffic composition",
+                                         value="urban mix (50 car/5 bus/20 auto/25 TW)",
+                                         choices=list(COMPOSITIONS)),
+    "vehicle_quantity": UserSettableParameter("slider", "Vehicle quantity", 150, 1, 800, 1),
+    "change_prob": UserSettableParameter("slider", "Lateral-shift probability", 1.0, 0.0, 1.0, 0.1),
 
     "obstacle_type": UserSettableParameter("choice", "Obstacle type", value="none",
                                            choices=["none", "fixed", "crossing"]),
     # fixed obstacle
-    "obstacle_lane": UserSettableParameter("slider", "Fixed: lane", 0, 0, max(LANES - 1, 1), 1),
-    "obstacle_x": UserSettableParameter("slider", "Fixed: position", 30, 0, 59, 1),
-    "obstacle_length": UserSettableParameter("slider", "Fixed: length (cells)", 1, 1, 10, 1),
+    "obstacle_lane": UserSettableParameter("slider", "Fixed: sub-lane", 0, 0, SUB_LANES - 1, 1),
+    "obstacle_x": UserSettableParameter("slider", "Fixed: position (cell)", 1000, 0, ROAD_CELLS - 1, 10),
+    "obstacle_length": UserSettableParameter("slider", "Fixed: length (cells)", 9, 1, 40, 1),
     # crossing obstacle
     "crossing_from": UserSettableParameter("choice", "Crossing: starts at", value="lane 0",
                                            choices=["lane 0", "last lane"]),
-    "crossing_x": UserSettableParameter("slider", "Crossing: position", 30, 0, 59, 1),
-    "crossing_dwell": UserSettableParameter("slider", "Crossing: steps per lane", 4, 1, 15, 1),
+    "crossing_x": UserSettableParameter("slider", "Crossing: position (cell)", 1000, 0, ROAD_CELLS - 1, 10),
+    "crossing_dwell": UserSettableParameter("slider", "Crossing: steps per sub-lane", 2, 1, 15, 1),
     "crossing_gap": UserSettableParameter("slider", "Crossing: steps between crossings", 15, 1, 100, 1),
 }
 
 # instantiate server
 server = ModularServer(
     NaSchTraffic,
-    [canvas_element, legend_element, agent_element, speed_chart, *spacetime_plots, fundamental_plot],
-    "Traffic Model",
+    [road_element, legend_element, agent_element, speed_chart, *spacetime_plots, fundamental_plot],
+    "Heterogeneous Traffic Model (Mallikarjuna & Rao 2009)",
     model_params,
 )
-# set server port
 server.port = 8555
-# edited
+
 if __name__ == "__main__":
     server.launch()
