@@ -1,5 +1,7 @@
 """
-Heterogeneous traffic CA on the cell structure of Mallikarjuna & Rao (2009),
+Master traffic simulation: heterogeneous Indian traffic with obstacles, pedestrians and accidents.
+
+The vehicles and the road follow Mallikarjuna & Rao (2009),
 "Cellular Automata Model for Heterogeneous Traffic", J. Adv. Transp. 43(3).
 
 Cell structure (paper, "Cell Size" section):
@@ -8,12 +10,21 @@ Cell structure (paper, "Cell Size" section):
   - one time step = 1 second, so speeds are in cells/s
   - every vehicle covers a block of L x W cells (Table 2)
 
-Each time step (= 1 s) has two parts (paper, "Vehicle Updating Procedure"):
+Each time step (= 1 s) runs in this order:
+  0. crash sites age (and clear), then the obstacles move
+     (traffic light, single pedestrians, nervous pedestrian crowds)
   1. lateral movement  - every vehicle, in random order, may shift one sub-lane
                          sideways using the paper's incentive + safety criteria
   2. longitudinal move - every vehicle updates its speed with Steps 0-3 and
                          then all vehicles move at once (Step 4)
-All the numbers come from Table 2.
+  3. crashes that happened in this step become accident sites
+All the vehicle numbers come from Table 2 of the paper.
+
+On top of the paper's model:
+  - fixed obstacle, single crossing pedestrians, a traffic light   (obstacle_type)
+  - nervous pedestrians who only cross as a crowd                   (obstacle_type)
+  - accidents caused by distracted drivers, which block the road and then clear
+Everything extra is off by default, so the plain model is the paper's model.
 """
 
 import numpy as np
@@ -51,17 +62,21 @@ COMPOSITIONS = {
                                                        "auto": 0.01, "tw": 0.43},
 }
 
+# What a road cell can hold. A value >= 0 is the id of the vehicle covering the cell.
 EMPTY = -1
-OBSTACLE = -2
+OBSTACLE = -2       # fixed obstacle
+PEDESTRIAN = -3     # a single crossing pedestrian
+RED_LIGHT = -4      # the stop line while the light is red
+ACCIDENT = -5       # blocked cell round a crash
+CROWD = -6          # one pedestrian of a nervous crowd that is crossing
+KIND_NAMES = {OBSTACLE: "fixed", PEDESTRIAN: "crossing", RED_LIGHT: "red_light",
+              ACCIDENT: "accident", CROWD: "crowd"}
 
+OBSTACLE_TYPES = ["fixed", "crossing", "traffic_light", "nervous_crossing"]
 
-class Obstacle:
-    """A blocked cell (or run of cells). Not a Mesa agent: it never moves by itself."""
-
-    def __init__(self, x, y, kind, length=1):
-        self.pos = (x, y)
-        self.kind = kind            # "fixed" or "crossing"
-        self.length = length
+# The blocked zone round a wreck reaches `accident_reach` sub-lanes sideways and this many
+# cells per unit of reach along the road (3 cells = 1.5 m, about one sub-lane width of 1.4 m).
+ZONE_CELLS_PER_REACH = 3
 
 
 class VehicleAgent(Agent):
@@ -87,6 +102,8 @@ class VehicleAgent(Agent):
         self.speed = 0
         self.prev_speed = 0             # speed at the end of the previous step
         self._next_pos = None
+        self.accident = None            # the Accident this vehicle is stuck in (None = free to drive)
+        self.crashed_into = None        # set during a step if the driver failed to stop
 
     @property
     def lanes(self):
@@ -96,6 +113,11 @@ class VehicleAgent(Agent):
     @property
     def rear(self):
         return self.pos[0] - self.length + 1        # may be negative; always used mod road length
+
+    def cells(self):
+        """Every (x, y) cell this vehicle covers."""
+        w = self.model.width
+        return [((self.rear + i) % w, y) for y in self.lanes for i in range(self.length)]
 
     def acceleration(self, v):
         """Table 2: acceleration depends on vehicle type and current speed."""
@@ -120,6 +142,8 @@ class VehicleAgent(Agent):
         If all hold, shift one sub-lane sideways (no forward movement) with
         probability change_prob.
         """
+        if self.accident:               # a wrecked vehicle cannot move sideways
+            return
         m = self.model
         x, y = self.pos
         v = self.speed
@@ -129,6 +153,20 @@ class VehicleAgent(Agent):
         gap_front = m.gap_ahead(x, self.lanes, want)
         if gap_front >= want:
             return
+
+        # What blocks me may be something that will not move: a fixed obstacle, a wreck or the
+        # blocked zone round a wreck. Then this is a forced shift, not an optional one:
+        #  - safety 2 only asks that the vehicle behind cannot reach me this step
+        #    (its actual speed, not its maximum speed), otherwise nobody in a queue could ever
+        #    pull out and the road would stay blocked for ever
+        #  - if it is an accident, nobody wants to stay trapped: shift for sure (probability 1)
+        p_change = m.change_prob
+        forced = False
+        if m.fixed or m.accidents:
+            things = m.things_ahead(x, self.lanes, gap_front)
+            forced = m.forced_shift and any(m.immovable(t) for t in things)
+            if any(m.accident_related(t) for t in things):
+                p_change = 1.0
 
         options = [y2 for y2 in (y - 1, y + 1) if 0 <= y2 <= m.lanes - self.width]
         m.random.shuffle(options)
@@ -143,10 +181,15 @@ class VehicleAgent(Agent):
             if m.gap_ahead(x, new_lanes, want) <= gap_front:
                 continue
             # safety 2: back gap must exceed the follower's maximum speed
+            # (forced shift: the follower's actual speed is enough)
             back_gap, follower = m.scan_behind(self.rear, entering, m.max_vmax + 1)
-            if follower is not None and back_gap <= follower.max_speed:
-                continue
-            if self.random.random() < m.change_prob:
+            if follower is not None:
+                if forced:
+                    if back_gap < follower.speed:
+                        continue
+                elif back_gap <= follower.max_speed:
+                    continue
+            if self.random.random() < p_change:
                 m.clear(self)
                 self.pos = (x, y2)
                 m.stamp(self)
@@ -156,6 +199,12 @@ class VehicleAgent(Agent):
     def step(self):
         """Longitudinal update, Steps 0-3 of the paper (Step 4 is advance())."""
         x, y = self.pos
+        if self.accident:               # stuck in a crash: stay exactly where we are
+            self.speed = 0
+            self._next_pos = self.pos
+            return
+
+        m = self.model
         v = self.prev_speed
 
         # Step 0: randomization parameter from the previous speed
@@ -164,13 +213,47 @@ class VehicleAgent(Agent):
         # Step 1: synchronization
         a = self.acceleration(v)
         sd = self.sync_distance(v)
-        gap, lead_speed = self.model.scan_ahead(x, self.lanes, sd + 1)
+        v_free = min(v + a, self.max_speed)                 # what I would do on an empty road
+        gap, lead_speed = m.scan_ahead(x, self.lanes, sd + 1)
+
+        # Traffic light: the stop line counts as a stopped leader when it is nearer than
+        # whatever else is ahead. Red: always. Yellow: only if I cannot reach the line within
+        # this step (a vehicle that can clear it in this second drives on).
+        at_light = False
+        if m.light_state != "green":
+            to_line = (m.light_x - x) % m.width             # 0 = my front is already on the line
+            if 1 <= to_line <= gap and (m.light_state == "red" or to_line > v_free):
+                gap, lead_speed, at_light = to_line - 1, 0, True
+
+        # A distracted driver does not brake. If something solid is within reach and they
+        # were moving at speed, they drive right up to it: that is a crash. Drivers can see
+        # a wreck or its blocked zone, so those are hit far less often (pileup_factor).
+        if (m.distraction > 0 and not at_light and gap < v_free
+                and self.prev_speed >= m.crash_speed):
+            things = m.things_ahead(x, self.lanes, gap)
+            target = next((t for t in things if m.crashable(t)), None)
+            if target is not None:
+                p_crash = m.distraction
+                if any(m.accident_related(t) for t in things):
+                    p_crash *= m.pileup_factor
+                if p_crash > 0 and self.random.random() < p_crash:
+                    self.crashed_into = target
+                    self.speed = gap                        # drives right up to it and stops there
+                    self._next_pos = ((x + gap) % m.width, y)
+                    return
+
         if gap > sd:
-            v = min(v + a, self.max_speed)                  # free road: accelerate
+            v = v_free                                      # free road: accelerate
         elif v < lead_speed:
-            v = min(v + a, self.max_speed)                  # slower than the leader: accelerate
+            v = v_free                                      # slower than the leader: accelerate
         elif v > lead_speed:
             v = max(v - self.decel_mandatory, 0)            # faster than the leader: decelerate
+        elif (v == 0 and gap > 0 and m.forced_shift and (m.fixed or m.accidents)
+              and any(m.immovable(t) for t in m.things_ahead(x, self.lanes, gap))):
+            # Stopped short of something that will never drive off (fixed obstacle, wreck,
+            # accident zone). The paper's rule would keep me here for ever, matching its
+            # speed of 0, so instead I close up to it (and can then shift round it).
+            v = v_free
         # (same speed as the leader: keep it)
 
         # Step 2: deceleration (no collisions)
@@ -185,22 +268,171 @@ class VehicleAgent(Agent):
 
         self.speed = v
         # Step 4 (repositioning) is computed here and carried out in advance()
-        self._next_pos = ((x + v) % self.model.width, y)
+        self._next_pos = ((x + v) % m.width, y)
 
     def advance(self):
         self.model.clear(self)
         self.pos = self._next_pos
         self.model.stamp(self)
+        if self.crashed_into is not None:
+            # do not build the accident yet: other vehicles are still moving this step
+            self.model.pending_crashes.append((self, self.crashed_into))
+            self.crashed_into = None
+
+
+class Accident:
+    """One crash site. The vehicles (and pedestrian crowds) involved are stuck, and the cells
+    next to them are blocked, until the timer runs out. Then everything clears."""
+
+    def __init__(self, model):
+        self.model = model
+        self.vehicles = []
+        self.groups = []
+        self.zone = {}               # (x, y) -> True once the cell is blocked, False while it waits to be free
+        self.timer = model.accident_duration
+
+    def involved_cells(self):
+        cells = []
+        for v in self.vehicles:
+            cells += v.cells()
+        for g in self.groups:
+            cells += g.cells_now()
+        return cells
+
+    def refresh_zone(self):
+        """Blocked area = `accident_reach` sub-lanes to each side of every involved cell, and
+        the same distance in metres (3 cells per sub-lane) in front of and behind it."""
+        m = self.model
+        involved = set(self.involved_cells())
+        for (x, y) in involved:
+            for d in range(1, m.accident_reach + 1):
+                for y2 in (y + d, y - d):
+                    if 0 <= y2 < m.lanes and (x, y2) not in involved:
+                        self.zone.setdefault((x, y2), False)
+            for d in range(1, m.accident_reach * ZONE_CELLS_PER_REACH + 1):
+                for x2 in ((x + d) % m.width, (x - d) % m.width):
+                    if (x2, y) not in involved:
+                        self.zone.setdefault((x2, y), False)
+
+    def fill(self):
+        """Block every zone cell that is empty right now (the others get blocked when freed)."""
+        m = self.model
+        for (x, y), placed in self.zone.items():
+            if not placed and m.occ[y, x] == EMPTY:
+                m.occ[y, x] = ACCIDENT
+                m.owner[(x, y)] = self
+                self.zone[(x, y)] = True
+
+    def update(self):
+        """Called once per step. Returns False when the accident has just cleared."""
+        self.timer -= 1
+        if self.timer <= 0:
+            self.clear()
+            return False
+        self.fill()
+        return True
+
+    def clear(self):
+        m = self.model
+        for (x, y), placed in self.zone.items():
+            if placed:
+                m.occ[y, x] = EMPTY
+                del m.owner[(x, y)]
+        for v in self.vehicles:
+            v.accident = None                        # free to drive off again (speed is 0)
+        for g in self.groups:
+            g.accident = None
+            g.remove(hit=True)                       # pedestrians involved are taken off the road
+        self.zone = {}
+
+
+class PedGroup:
+    """Pedestrians who decided to cross together. They cross side by side as a block: a group of
+    n takes up n adjacent cells (x0 ... x0 + n - 1) in whichever sub-lane it is in."""
+
+    def __init__(self, model, n, kerb, desperate, x0):
+        self.model = model
+        self.n = n
+        self.kerb = kerb                             # 0 = starts at sub-lane 0, 1 = starts at the last sub-lane
+        self.dir = 1 if kerb == 0 else -1
+        self.start = 0 if kerb == 0 else model.lanes - 1
+        self.x0 = x0 % model.width                   # leftmost cell of the group
+        self.desperate = desperate                   # ran out of patience: will not check traffic speed
+        self.lane = None                             # None = still on the kerb
+        self.timer = 0
+        self.accident = None
+        self.stuck = 0                               # steps in a row it has been unable to step on
+        self.tolerance = 1.0                         # multiplies the speed limit of rule 2 (grows with impatience and crowd size)
+
+    def xs(self):
+        return [(self.x0 + i) % self.model.width for i in range(self.n)]
+
+    def cells_now(self):
+        return [] if self.lane is None else [(x, self.lane) for x in self.xs()]
+
+    def lift(self):
+        """Take the group off the cells it stands on."""
+        m = self.model
+        for (x, y) in self.cells_now():
+            m.occ[y, x] = EMPTY
+            del m.owner[(x, y)]
+
+    def remove(self, hit):
+        m = self.model
+        self.lift()
+        self.lane = None
+        if self in m.groups:
+            m.groups.remove(self)
+        if hit:
+            m.peds_hit += self.n
+        else:
+            m.peds_crossed += self.n
+            m.groups_crossed += 1
 
 
 class NaSchTraffic(Model):
     def __init__(self, height=5, width=2000, vehicle_quantity=150,
                  composition="urban mix (50 car/5 bus/20 auto/25 TW)",
                  change_prob=1.0,
+                 # "none", one of OBSTACLE_TYPES, several joined with "+", or "all"
                  obstacle_type="none",
-                 obstacle_lane=0, obstacle_x=1000, obstacle_length=9,
-                 crossing_from="lane 0", crossing_x=1000,
-                 crossing_dwell=2, crossing_gap=15,
+                 # --- fixed obstacle ---
+                 obstacle_lane=0, obstacle_x=250, obstacle_length=9,
+                 # --- where pedestrians (single or nervous) turn up: a stretch of kerb ---
+                 ped_zone_x=1250,     # middle of the stretch (cell)
+                 ped_zone_length=120,  # its length in cells (120 = 60 m; the road length = anywhere)
+                 # --- single pedestrians (obstacle_type "crossing") ---
+                 crossing_from="lane 0",
+                 crossing_dwell=1,    # steps a pedestrian needs per sub-lane (1.4 m): 1 = 1.4 m/s
+                 crossing_gap=15,     # steps between two pedestrians setting off
+                 # --- traffic light (one red phase) ---
+                 light_x=1750, red_start_step=40, red_duration=20, yellow_duration=3,
+                 # --- nervous pedestrians (obstacle_type "nervous_crossing") ---
+                 nervous_from="both",  # which kerb(s) pedestrians gather at: "lane 0", "last lane", "both"
+                 ped_arrival=0.08,    # chance per step that one more pedestrian reaches a kerb
+                 gather_radius=10,    # pedestrians within this many cells of each other count as one crowd
+                 group_min=3,         # a crowd this big feels confident enough to cross
+                 ped_patience=80,     # steps after which waiting pedestrians cross anyway (and
+                                      #   stop checking traffic speed, because they are fed up)
+                 speed_rule=True,     # only step out if the nearest approaching vehicle is slow
+                 group_cap=8,         # biggest crowd that crosses as one block
+                 ped_squeeze=8,       # a block on the road that cannot move on for this many steps slips between the
+                                      #   stopped vehicles and is across (0 = off: blocks wait for as long as it takes)
+                 ped_shift=6,         # on the road, a block looks up to this many cells sideways for a gap (only if ped_squeeze > 0)
+                 gradual_impatience=True,  # the longer the first pedestrian has waited, the smaller the crowd they
+                                      #   need and the faster the traffic they will accept (False = hard deadline only)
+                 crowd_boost=0.25,    # each extra pedestrian in the crowd raises the accepted traffic speed by this
+                                      #   fraction (0 = off); capped at 2.5x, after Faria et al. (1.5-2.5x)
+                 # --- accidents (work with every obstacle type) ---
+                 distraction=0.0,     # chance per step that a driver does not brake
+                 crash_speed=10,      # a distracted driver only crashes if they were doing at least this (cells/s; 10 = 18 km/h)
+                 accident_duration=60,  # steps until a crash site clears
+                 accident_reach=1,    # blocked sub-lanes to each side of a wreck (and 3 cells per unit along the road)
+                 pileup_factor=0.0,   # 0 = nobody drives into a visible wreck; 1 = same chance as anything
+                 # --- vehicles stuck behind something that will not move ---
+                 forced_shift=True,   # close up to it and pull out even with a queue behind
+                                      #   (False = the paper's rules only: the road then stays blocked)
+                 max_steps=300,
                  seed=None):
         super().__init__(seed=seed)
         self.height = height
@@ -208,11 +440,15 @@ class NaSchTraffic(Model):
         self.width = width                  # road length in 0.5 m cells
         self.change_prob = change_prob
         self.composition = composition
+        self.max_steps = max_steps
+        self.forced_shift = forced_shift
         self.lane_changes = 0
         self.schedule = SimultaneousActivation(self)
 
-        # occ[y, x] = id of the vehicle in that cell, EMPTY, or OBSTACLE
+        # occ[y, x] = id of the vehicle in that cell, EMPTY, or one of the obstacle codes
         self.occ = np.full((height, width), EMPTY, dtype=np.int32)
+        # owner[(x, y)] = the Accident or PedGroup an ACCIDENT / CROWD cell belongs to
+        self.owner = {}
 
         self.average_speed = 0.0
         self.averages = []
@@ -222,31 +458,81 @@ class NaSchTraffic(Model):
         self.occupancies = []
         self.space_time = []
 
-        # obstacles
+        # which obstacles are switched on
         self.obstacle_type = obstacle_type
-        self.obstacles = []             # fixed obstacle
-        self.crossing_obs = None        # the moving obstacle
-        self.crossing_lane = None       # None = currently off the road
-        self.crossing_from = crossing_from
-        self.crossing_x = min(crossing_x, width - 1)
-        self.crossing_dwell = crossing_dwell
-        self.crossing_gap = crossing_gap
-        self.crossing_timer = crossing_gap   # steps until the first appearance
+        if obstacle_type == "all":
+            self.active = set(OBSTACLE_TYPES)
+        else:
+            self.active = set(obstacle_type.split("+")) & set(OBSTACLE_TYPES)
 
-        if obstacle_type == "fixed":
+        # fixed obstacle
+        self.fixed = None                   # (x, sub-lane, length)
+        if "fixed" in self.active:
             lane = min(obstacle_lane, self.lanes - 1)
             length = min(obstacle_length, width - 1)
             for i in range(length):
                 self.occ[lane, (obstacle_x + i) % width] = OBSTACLE
-            self.obstacles.append(Obstacle(obstacle_x % width, lane, "fixed", length))
-        elif obstacle_type == "crossing":
-            self.crossing_obs = Obstacle(self.crossing_x, None, "crossing")
+            self.fixed = (obstacle_x % width, lane, length)
+
+        # stretch of kerb where pedestrians turn up
+        self.ped_zone_length = max(1, min(ped_zone_length, width))
+        self.ped_zone_start = (ped_zone_x - self.ped_zone_length // 2) % width
+
+        # single pedestrians
+        self.crossing_obs = []              # the pedestrians on the road right now
+        self.crossing_from = crossing_from
+        self.crossing_dwell = crossing_dwell
+        self.crossing_gap = crossing_gap
+        self.crossing_timer = crossing_gap  # steps until the first one appears
+        self.singles_crossed = 0
+
+        # traffic light (one yellow + red phase)
+        self.light_x = min(light_x, width - 1)
+        self.red_start_step = red_start_step
+        self.red_duration = red_duration
+        self.yellow_duration = yellow_duration
+        self.light_state = "green"
+
+        # nervous pedestrians
+        self.ped_arrival = ped_arrival
+        self.gather_radius = gather_radius
+        self.group_min = group_min
+        self.ped_patience = ped_patience
+        self.speed_rule = speed_rule
+        self.group_cap = group_cap
+        self.ped_squeeze = ped_squeeze
+        self.ped_shift = ped_shift
+        self.squeezed = 0               # pedestrians who slipped through stopped traffic
+        self.gradual_impatience = gradual_impatience
+        self.crowd_boost = crowd_boost
+        self.kerbs = {"lane 0": [0], "last lane": [1]}.get(nervous_from, [0, 1])   # "both" -> [0, 1]
+        self.waiting = [[], []]         # [x, arrival step] of pedestrians waiting at kerb 0 and kerb 1
+        self.groups = []                # the crowds crossing right now (any number, anywhere)
+        self.peds_crossed = 0           # pedestrians who got across
+        self.groups_crossed = 0         # ...in this many crowds
+        self.peds_hit = 0               # pedestrians involved in a crash
+        self.group_sizes = []           # size of every crowd at the moment it set off
+
+        # accidents
+        self.distraction = distraction
+        self.crash_speed = crash_speed
+        self.accident_duration = accident_duration
+        self.accident_reach = accident_reach
+        self.pileup_factor = pileup_factor
+        self.accidents = []             # crash sites that are active right now
+        self.pending_crashes = []
+        self.collisions = 0
 
         self.datacollector = DataCollector(
             model_reporters={"Average_Speed": "average_speed",
                              "Lane_Changes": "lane_changes",
                              "Flow": "flow",
-                             "Occupancy": "occupancy"},
+                             "Occupancy": "occupancy",
+                             "Collisions": "collisions",
+                             "Active_Accidents": lambda m: len(m.accidents),
+                             "Peds_Waiting": lambda m: m.waiting_now(),
+                             "Peds_Crossed": "peds_crossed",
+                             "Peds_Hit": "peds_hit"},
             agent_reporters={"Type": lambda a: a.vtype,
                              "PosX": lambda a: a.pos[0],
                              "Lane": lambda a: a.pos[1],
@@ -323,7 +609,7 @@ class NaSchTraffic(Model):
             return limit, None
         gap = int(np.argmax(blocked))
         column = block[:, gap]
-        if np.any(column == OBSTACLE):
+        if np.any(column < EMPTY):
             return gap, 0
         return gap, min(self.schedule._agents[int(i)].prev_speed for i in column if i >= 0)
 
@@ -341,46 +627,245 @@ class NaSchTraffic(Model):
         ids = [int(i) for i in block[:, gap] if i >= 0]
         return gap, (self.schedule._agents[ids[0]] if ids else None)
 
+    def things_ahead(self, x, lanes, gap):
+        """Whatever sits in the first blocked column, `gap` empty cells in front of column x.
+        Each thing is (kind, object): ("vehicle", agent), ("crowd", PedGroup),
+        ("accident", Accident), ("fixed", None), ("crossing", None) or ("red_light", None)."""
+        col = (x + 1 + gap) % self.width
+        things = []
+        for y in lanes:
+            code = int(self.occ[y, col])
+            if code == EMPTY:
+                continue
+            if code >= 0:
+                thing = ("vehicle", self.schedule._agents[code])
+            else:
+                thing = (KIND_NAMES[code], self.owner.get((col, y)))
+            if thing not in things:
+                things.append(thing)
+        return things
+
+    def crashable(self, thing):
+        """Things a distracted driver can really hit: other vehicles, fixed obstacles, accident
+        cells and nervous pedestrians. (Not red lights, and not the single pedestrians of the
+        plain "crossing" obstacle.)"""
+        return thing[0] in ("vehicle", "fixed", "accident", "crowd")
+
+    def accident_related(self, thing):
+        """A wreck, a blocked cell round a wreck, or a crowd caught in a crash."""
+        kind, obj = thing
+        return kind == "accident" or (kind in ("vehicle", "crowd") and obj.accident is not None)
+
+    def immovable(self, thing):
+        """Something that will not get out of the way by itself: a fixed obstacle, or anything
+        that is part of an accident. (Pedestrians and the red light go away on their own.)"""
+        return thing[0] == "fixed" or self.accident_related(thing)
+
     def active_obstacles(self):
-        """Obstacles currently on the road (used by the plots)."""
-        if self.obstacle_type == "fixed":
-            return self.obstacles
-        if self.obstacle_type == "crossing" and self.crossing_lane is not None:
-            return [self.crossing_obs]
-        return []
+        """Everything on the road that is not a vehicle, as (x, sub-lane, length, kind).
+        Used by the plots."""
+        out = []
+        if self.fixed:
+            out.append((self.fixed[0], self.fixed[1], self.fixed[2], "fixed"))
+        ys, xs = np.nonzero(self.occ < OBSTACLE)
+        for x, y in zip(xs, ys):
+            out.append((int(x), int(y), 1, KIND_NAMES[int(self.occ[y, x])]))
+        return out
+
+    # ---------- traffic light ----------
+    def update_light(self):
+        t = self.schedule.steps + 1
+        yellow_start = max(1, self.red_start_step - self.yellow_duration)
+        red_end = self.red_start_step + self.red_duration
+
+        if yellow_start <= t < self.red_start_step:
+            self.light_state = "yellow"
+        elif self.red_start_step <= t < red_end:
+            self.light_state = "red"
+            # the stop line is drawn on the road wherever no vehicle is standing on it
+            col = self.occ[:, self.light_x]
+            col[col == EMPTY] = RED_LIGHT
+        elif self.light_state != "green":
+            self.light_state = "green"
+            col = self.occ[:, self.light_x]
+            col[col == RED_LIGHT] = EMPTY
+
+    # ---------- single pedestrians ----------
+    def zone_cells(self):
+        return [(self.ped_zone_start + i) % self.width for i in range(self.ped_zone_length)]
 
     def update_crossing(self):
-        obs = self.crossing_obs
-        cx = self.crossing_x
-        start = 0 if self.crossing_from == "lane 0" else self.lanes - 1
-        direction = 1 if start == 0 else -1
+        # 1. every pedestrian on the road moves on by itself
+        remaining = []
+        for p in self.crossing_obs:
+            p["timer"] -= 1
+            if p["timer"] > 0:
+                remaining.append(p)
+                continue
+            nxt = p["lane"] + p["dir"]
+            if nxt < 0 or nxt >= self.lanes:       # finished crossing the whole road
+                self.occ[p["lane"], p["x"]] = EMPTY
+                self.singles_crossed += 1
+            elif self.occ[nxt, p["x"]] == EMPTY:
+                self.occ[p["lane"], p["x"]] = EMPTY
+                self.occ[nxt, p["x"]] = PEDESTRIAN
+                p["lane"] = nxt
+                p["timer"] = self.crossing_dwell
+                remaining.append(p)
+            else:
+                remaining.append(p)                # something is in the next cell; retry next step
+        self.crossing_obs = remaining
 
+        # 2. a new pedestrian sets off every crossing_gap steps, whether or not the others are across
         self.crossing_timer -= 1
+        if self.crossing_timer <= 0:
+            start = 0 if self.crossing_from == "lane 0" else self.lanes - 1
+            direction = 1 if start == 0 else -1
+            free_xs = [x for x in self.zone_cells() if self.occ[start, x] == EMPTY]
+            if free_xs:
+                cx = self.random.choice(free_xs)
+                self.occ[start, cx] = PEDESTRIAN
+                self.crossing_obs.append({"x": cx, "lane": start, "dir": direction,
+                                          "timer": self.crossing_dwell})
+                self.crossing_timer = self.crossing_gap
 
-        if self.crossing_lane is None:             # waiting off-road
-            if self.crossing_timer <= 0 and self.occ[start, cx] == EMPTY:
-                self.occ[start, cx] = OBSTACLE
-                obs.pos = (cx, start)
-                self.crossing_lane = start
-                self.crossing_timer = self.crossing_dwell
-            return
+    # ---------- nervous pedestrians ----------
+    def waiting_now(self):
+        return len(self.waiting[0]) + len(self.waiting[1])
 
-        if self.crossing_timer > 0:                # still dwelling in this sub-lane
-            return
+    def approach_speed(self, x0, lane):
+        """Speed of the nearest vehicle coming towards cell x0 in this sub-lane, looking back
+        as far as the fastest vehicle travels in 2 s. 0 if there is none or it is not moving."""
+        back = self.occ[lane, (x0 - 1 - np.arange(2 * self.max_vmax)) % self.width]
+        hit = np.nonzero(back != EMPTY)[0]
+        if len(hit) == 0:
+            return 0
+        code = int(back[hit[0]])
+        return self.schedule._agents[code].speed if code >= 0 else 0
 
-        nxt = self.crossing_lane + direction
-        if nxt < 0 or nxt >= self.lanes:           # crossed the whole road
-            self.occ[self.crossing_lane, cx] = EMPTY
-            obs.pos = (cx, None)
-            self.crossing_lane = None
-            self.crossing_timer = self.crossing_gap
-        elif self.occ[nxt, cx] == EMPTY:
-            self.occ[self.crossing_lane, cx] = EMPTY
-            self.occ[nxt, cx] = OBSTACLE
-            obs.pos = (cx, nxt)
-            self.crossing_lane = nxt
-            self.crossing_timer = self.crossing_dwell
-        # else: a vehicle is in the next cell, so wait and retry next step
+    def try_enter(self, g, lane):
+        """Can crowd g step into `lane` right now? If yes, move it there."""
+        # Already on the road? Then the block may also slide a few cells sideways to find a gap.
+        shifts = [0]
+        if self.ped_squeeze > 0 and g.lane is not None:
+            for s in range(1, self.ped_shift + 1):
+                shifts += [s, -s]
+        chosen = None
+        for s in shifts:
+            xs = [(x + s) % self.width for x in g.xs()]
+            # rule 1: the whole crowd needs free cells side by side in that sub-lane
+            if not all(self.occ[lane, x] == EMPTY for x in xs):
+                continue
+            # rule 2: the nearest approaching vehicle must be slow enough. The more sub-lanes still
+            # to cross, the slower it must be:  speed < tolerance * v_max / (sub-lanes left to cross).
+            # Nobody checks this once they are desperate (patience ran out).
+            if self.speed_rule and not g.desperate:
+                lanes_left = (self.lanes - lane) if g.dir == 1 else (lane + 1)
+                fastest = max(self.approach_speed(x, lane) for x in xs)
+                if fastest >= g.tolerance * self.max_vmax / lanes_left:
+                    continue
+            chosen = (s, xs)
+            break
+        if chosen is None:
+            return False
+        g.lift()                                     # leave the sub-lane they were in
+        g.x0 = (g.x0 + chosen[0]) % self.width
+        g.lane = lane
+        for x in chosen[1]:                          # take the new one
+            self.occ[lane, x] = CROWD
+            self.owner[(x, lane)] = g
+        g.timer = self.crossing_dwell
+        return True
+
+    def offset(self, x, anchor):
+        """Signed distance from anchor to x round the ring, in cells."""
+        return ((x - anchor + self.width // 2) % self.width) - self.width // 2
+
+    def update_pedestrians(self):
+        steps = self.schedule.steps
+        # 1. pedestrians keep turning up somewhere along the kerb(s) and wait
+        for kerb in self.kerbs:
+            if self.random.random() < self.ped_arrival and len(self.waiting[kerb]) < self.ped_zone_length:
+                x = (self.ped_zone_start + self.random.randrange(self.ped_zone_length)) % self.width
+                self.waiting[kerb].append([x, steps])
+
+        # 2. crowds that are already crossing move along (each one on its own)
+        for g in list(self.groups):
+            if g.accident:                           # caught in a crash, frozen until it clears
+                continue
+            g.timer -= 1
+            if g.timer > 0:
+                continue
+            nxt = g.lane + g.dir
+            if nxt < 0 or nxt >= self.lanes:         # made it across
+                g.remove(hit=False)
+            elif self.try_enter(g, nxt):
+                g.stuck = 0
+            elif self.ped_squeeze > 0:               # could not move on: after a while they slip between the
+                g.stuck += 1                         # stopped vehicles instead of standing there for ever
+                if g.stuck >= self.ped_squeeze:
+                    self.squeezed += g.n
+                    g.remove(hit=False)
+
+        # 3. has a crowd gathered somewhere that feels confident (or lost patience)?
+        #    Whoever has waited longest is looked at first; their crowd is everybody within
+        #    gather_radius cells of them.
+        for kerb in self.kerbs:
+            for p in sorted(self.waiting[kerb], key=lambda q: q[1]):
+                if p not in self.waiting[kerb]:      # already left with an earlier crowd
+                    continue
+                crowd = sorted((q for q in self.waiting[kerb]
+                                if abs(self.offset(q[0], p[0])) <= self.gather_radius),
+                               key=lambda q: (abs(self.offset(q[0], p[0])), q[1]))[:self.group_cap]
+                n = len(crowd)
+                wait = steps - p[1]
+                desperate = wait >= self.ped_patience
+                need = self.group_min
+                tol = 1.0
+                if self.gradual_impatience:
+                    # every ped_patience/group_min steps of waiting, one fewer companion is needed,
+                    # and the traffic speed they will accept grows linearly up to 2x at the deadline
+                    need = max(1, self.group_min - int(wait * self.group_min / self.ped_patience))
+                    tol += wait / self.ped_patience
+                if self.crowd_boost > 0:
+                    tol *= min(1 + self.crowd_boost * (n - 1), 2.5)    # safety in numbers
+                if n >= need or desperate:
+                    # they cross side by side as a block, centred on where the crowd was standing
+                    centre = (p[0] + round(sum(self.offset(q[0], p[0]) for q in crowd) / n)) % self.width
+                    g = PedGroup(self, n, kerb, desperate, centre - n // 2)
+                    g.tolerance = tol
+                    if self.try_enter(g, g.start):
+                        self.groups.append(g)
+                        for q in crowd:
+                            self.waiting[kerb].remove(q)
+                        self.group_sizes.append(n)
+
+    # ---------- accidents ----------
+    def register_crash(self, veh, target):
+        kind, obj = target
+        acc, group = None, None
+        if kind == "vehicle":
+            acc = obj.accident                       # already wrecked? then this is a pile-up
+        elif kind == "accident":
+            acc = obj                                # drove into an existing crash site
+        elif kind == "crowd":
+            group = obj
+            acc = group.accident
+        if acc is None:
+            acc = Accident(self)
+            self.accidents.append(acc)
+        for v in (veh, obj):
+            if isinstance(v, VehicleAgent) and v.accident is None:
+                v.accident = acc
+                v.speed = 0                          # wrecked: no longer moving
+                acc.vehicles.append(v)
+        if group is not None and group.accident is None:
+            group.accident = acc
+            acc.groups.append(group)
+        acc.timer = self.accident_duration           # a new crash restarts the clock
+        acc.refresh_zone()
+        acc.fill()
+        self.collisions += 1
 
     # ---------- measurement ----------
     def _measure(self):
@@ -400,12 +885,19 @@ class NaSchTraffic(Model):
 
     # ---------- one time step (= 1 s) ----------
     def step(self):
-        if self.schedule.steps == 300:
+        if self.schedule.steps == self.max_steps:
             self.running = False
 
-        # 0. obstacle moves first so vehicles react to it this same step
-        if self.obstacle_type == "crossing":
+        # 0. crash sites age (and clear), then obstacles move, so vehicles react this same step
+        for a in list(self.accidents):
+            if not a.update():
+                self.accidents.remove(a)
+        if "traffic_light" in self.active:
+            self.update_light()
+        if "crossing" in self.active:
             self.update_crossing()
+        if "nervous_crossing" in self.active:
+            self.update_pedestrians()
 
         # remember every vehicle's speed from the previous step
         # (Step 0 and the leader's speed in Step 1 both use it)
@@ -421,14 +913,23 @@ class NaSchTraffic(Model):
                 car.try_change_lane()
 
         # 2. longitudinal update (Steps 0-3 for all, then Step 4 for all)
+        self.pending_crashes = []
         self.schedule.step()
+
+        # 3. now that everybody has moved, build the accident sites. A driver only really hit
+        #    something if it is still there: a vehicle that drove off was never struck.
+        for veh, target in self.pending_crashes:
+            if target[0] == "vehicle" and target[1].speed > 0:
+                continue
+            self.register_crash(veh, target)
+
         self._measure()
         self.averages.append(self.average_speed)
         self.flows.append(self.flow)
         self.occupancies.append(self.occupancy)
         self.datacollector.collect(self)
 
-        # 3. photo of the road: vehicles = 1, obstacles = 0.5 (grey)
+        # 4. photo of the road: vehicles = 1, everything else on the road = 0.5 (grey)
         frame = np.where(self.occ >= 0, 1.0, 0.0)
-        frame[self.occ == OBSTACLE] = 0.5
+        frame[self.occ < EMPTY] = 0.5
         self.space_time.append(frame)

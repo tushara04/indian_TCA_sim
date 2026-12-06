@@ -1,59 +1,97 @@
 # Traffic Cellular Automata Simulation in an Indian Context
 
-the readme is from the model we used as a foundation for our model; will update the readme soon. [the github](https://github.com/ed-ij/nasch_traffic_model)
+A cellular-automaton simulation of mixed Indian road traffic, written in Python on the
+[Mesa](https://mesa.readthedocs.io) agent-based modelling framework.
 
-## Summary
+This is the **master simulation**: it combines the three lines of work in this repository.
 
-This model is a looped implementation of the cellular automata (CA) described by Nagel and Schreckenberg (NaSch). 
-The NaSch CA model splits agent (vehicle) actions into four stages:
-1. Acceleration
-2. Braking
-3. Randomisation
-4. Vehicle Movement
+| Came from | What it contributes |
+|---|---|
+| `heterogeneous-traffic` | The engine: five vehicle types of different sizes and performance on a road of 0.5 m x 1.4 m cells, with the driving and lateral-shift rules of Mallikarjuna & Rao (2009) |
+| `main` | A traffic light, many independent crossing pedestrians, and a control panel that only shows the sliders of the chosen obstacle |
+| `nervous-pedestrians-accidents` | Pedestrians who only cross as a crowd, and accidents that block the road and then clear |
 
-In this implementation the 4th action is separated from the other actions to simulate simultaneous activation of the agents.
-This isn't strictly necessary for non-multithreaded processes but ensures that vehicle positions wouldn't cause conflicts if it were multithreaded.
+`docs/model_explained.pdf` explains the whole model without any code: the road, the vehicles,
+every rule, every parameter, and what each feature does to the traffic.
 
-The model is written in Python using the Mesa ABM framework which allows for easy visualisation.
+## The model in short
 
-The vehicle quantity and the max speed are adjustable parameters in the visualisation. 
-By default, the vehicle quantity is 5, and the max speed is 4.
+- **Road:** a 1 km ring, 7 m wide. One cell is 0.5 m long and 1.4 m wide, so the road is
+  2000 cells long and 5 sub-lanes wide. One time step is one second.
+- **Vehicles:** cars, buses, trucks, autos (three-wheelers) and two-wheelers. Each covers a block
+  of cells and has its own top speed, acceleration, braking and random-slowdown probabilities
+  (Table 2 of the paper).
+- **Each step:** obstacles move, then every vehicle may shift one sub-lane sideways, then every
+  vehicle updates its speed and all move forward at once.
+- **Obstacles (optional, any combination):** a fixed obstacle, single crossing pedestrians,
+  a traffic light, nervous pedestrian crowds.
+- **Accidents (optional):** distracted drivers who fail to brake crash; the wreck and a zone
+  round it block the road until the site clears.
+- **Measured:** average speed, flow, occupancy, lateral shifts, crashes, pedestrians
+  waiting / crossed / hit.
 
-This implementation was developed by studying Jackie Kazil's Mesa implementation of the Schelling Segregation Model.
+With every extra switched off, the model gives exactly the same results as the
+`heterogeneous-traffic` branch for the same seed.
 
 ## Installation
 
-Mesa requires Python 3.6+. 
-It's recommended that you use a virtual-environment, so you don't modify your base installation of Python. 
-
-To install the additional dependencies use pip and the requirements.txt in this directory. 
-
+Mesa 1.x is needed (Mesa 2 and later removed the visualisation classes used here). Python 3.8+.
 
 ```
-    $ pip install -r requirements.txt
+    $ python3 -m venv .venv
+    $ .venv/bin/pip install -r requirements.txt
 ```
 
-## How to Run
+## How to run
 
-To run the model interactively, run the following in this directory:
+Interactive dashboard:
 
 ```
-    $ mesa runserver
+    $ .venv/bin/python server.py
 ```
- 
-Then open your browser to [http://127.0.0.1:8555/](http://127.0.0.1:8555/) (some interpreters/IDEs will do this for you). 
-To run the model press Reset, adjust the frame rate, vehicle vehicle_quantity and max speed as required, then press Start.
+
+Then open [http://127.0.0.1:8555/](http://127.0.0.1:8555/). Choose the traffic mix, the number of
+vehicles and an obstacle type on the left, press **Reset**, then **Start**.
+
+From Python (no browser):
+
+```python
+from model import NaSchTraffic
+
+m = NaSchTraffic(vehicle_quantity=150, obstacle_type="traffic_light", seed=1)
+for _ in range(300):
+    m.step()
+print(m.average_speed, m.flow, m.occupancy)
+```
+
+`obstacle_type` is `"none"`, `"fixed"`, `"crossing"`, `"traffic_light"`, `"nervous_crossing"`,
+several joined with `+` (for example `"fixed+traffic_light"`), or `"all"`.
+Accidents are switched on with `distraction > 0` and work with every obstacle type.
 
 ## Files
 
-* [run.py](run.py): Launches the model visualization server. Can be run using the command ``mesa runserver``.
-* [model.py](model.py): Contains the agent class, and the overall model class.
-* [server.py](server.py): Defines classes for visualizing the model in the browser via Mesa's modular server, and instantiates a visualization server.
-* [analysis.ipynb](analysis.ipynb): Jupyter notebook demonstrating basic model usage including a parameter sweep.
+* [model.py](model.py): the vehicles, pedestrians, accidents and the model itself (all the rules).
+* [server.py](server.py): the browser dashboard and its sliders.
+* [custom_modules.py](custom_modules.py): the dashboard's drawings (road view, close-up,
+  average speed, space-time diagrams, flow against occupancy).
+* [run.py](run.py): launches the dashboard with `mesa runserver`.
+* [analysis.ipynb](analysis.ipynb): running the model and parameter sweeps in a notebook.
+* [FEATURES.md](FEATURES.md): the obstacles, pedestrians and accidents in detail.
+* [docs/model_explained.pdf](docs/model_explained.pdf): the full explanation of the model.
+* [docs/figures](docs/figures): the figures used in that document.
 
-## Further Reading
+## References
 
-Nagel and Schreckenberg's original paper describing the model:
+* Ch. Mallikarjuna and K. R. Rao, "Cellular automata model for heterogeneous traffic",
+  Journal of Advanced Transportation, 43(3), 2009.
+* K. Nagel and M. Schreckenberg, "A cellular automaton model for freeway traffic",
+  Journal de Physique I, 2(12), 1992.
+* M. Rickert, K. Nagel, M. Schreckenberg and A. Latour, "Two lane traffic simulations using
+  cellular automata", Physica A, 231(4), 1996.
+* B. S. Kerner, S. L. Klenov and D. E. Wolf, "Cellular automata approach to three-phase traffic
+  theory", Journal of Physics A, 35(47), 2002 (the synchronization distance).
+* J. J. Faria, S. Krause and J. Krause, "Collective behavior in road crossing pedestrians: the
+  role of social information", Behavioral Ecology, 21(6), 2010 (safety in numbers).
 
-[K. Nagel and M. Schreckenberg, ‘A cellular automaton model for freeway traffic,’ Journal de physique I, vol. 2, no. 12, pp. 2221–2229, 1992.](https://pdfs.semanticscholar.org/6e47/833b8d566f4b2edff695939241da2289ccc9.pdf?)
-
+The original single-lane model this project started from:
+[ed-ij/nasch_traffic_model](https://github.com/ed-ij/nasch_traffic_model).

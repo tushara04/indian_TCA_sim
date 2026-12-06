@@ -52,3 +52,6 @@ geckodriver.log
 
 # copied changelog
 docs/source/changelog.m
+# local virtual environments
+.venv/
+venv/
