@@ -35,11 +35,17 @@ With every extra switched off, the model gives exactly the same results as the
 
 ## Installation
 
-Mesa 1.x is needed (Mesa 2 and later removed the visualisation classes used here). Python 3.8+.
+You need Git and Python 3.8 or later. Mesa 1.x is required (Mesa 2 and later removed the
+visualisation classes used here); `requirements.txt` pins it.
+
+One-time setup:
 
 ```
-    $ python3 -m venv .venv
-    $ .venv/bin/pip install -r requirements.txt
+git clone -b combined https://github.com/tushara04/indian_TCA_sim
+cd indian_TCA_sim
+python3 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
 ```
 
 ## How to run
@@ -47,11 +53,28 @@ Mesa 1.x is needed (Mesa 2 and later removed the visualisation classes used here
 Interactive dashboard:
 
 ```
-    $ .venv/bin/python server.py
+python server.py
 ```
 
-Then open [http://127.0.0.1:8555/](http://127.0.0.1:8555/). Choose the traffic mix, the number of
-vehicles and an obstacle type on the left, press **Reset**, then **Start**.
+The dashboard opens in the browser at [http://127.0.0.1:8555/](http://127.0.0.1:8555/).
+
+1. Choose the traffic mix, the number of vehicles and an obstacle type on the left.
+2. Press **Reset**. Changes to any slider or menu only take effect after a Reset.
+3. Press **Start** to run, or **Step** to advance one second at a time.
+
+Press `Ctrl+C` in the terminal to stop the server.
+
+On later days only the environment has to be activated again:
+
+```
+cd indian_TCA_sim
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+python server.py
+```
+
+To see accidents, choose the obstacle type `nervous_crossing` or `traffic_light`, raise the
+driver distraction slider above 0 (0.05 to 0.1 for a demonstration), and press **Reset**.
+Crashes need a queue to run into, so there are almost none on an open road.
 
 From Python (no browser):
 
