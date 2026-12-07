@@ -39,7 +39,8 @@ class AgentElement(TextElement):
                      % (model.waiting_now(), sum(g.n for g in model.groups), model.peds_crossed,
                         model.groups_crossed, model.squeezed, model.peds_hit))
         if model.distraction > 0 or model.collisions:
-            text += "<br>Crashes so far: %d &nbsp; active accident sites: %d" % (model.collisions, len(model.accidents))
+            text += "<br>Crashes so far: %d (%d into a moving vehicle) &nbsp; active accident sites: %d" % (
+                model.collisions, model.rear_end_crashes, len(model.accidents))
         return text
 
 
@@ -140,8 +141,9 @@ model_params = {
     "ped_squeeze": UserSettableParameter("slider", "Nervous: max steps stuck on the road (0 = no limit)", 8, 0, 40, 1),
     "ped_shift": UserSettableParameter("slider", "Nervous: sidestep to find a gap (cells)", 6, 0, 20, 1),
     # accidents (work with every obstacle type)
-    "distraction": UserSettableParameter("slider", "Accidents: driver distraction chance per step", 0.0, 0.0, 0.2, 0.005),
+    "distraction": UserSettableParameter("slider", "Accidents: driver distraction chance per step", 0.0, 0.0, 0.2, 0.001),
     "crash_speed": UserSettableParameter("slider", "Accidents: slowest speed that still crashes (cells/s)", 10, 1, 30, 1),
+    "rear_end": UserSettableParameter("checkbox", "Accidents: can also run into a vehicle that is still moving", True),
     "accident_duration": UserSettableParameter("slider", "Accidents: steps until cleared", 60, 10, 300, 5),
     "accident_reach": UserSettableParameter("slider", "Accidents: blocked sub-lanes beside a wreck", 1, 0, 3, 1),
     "pileup_factor": UserSettableParameter("slider", "Accidents: pile-up chance (0 = drivers see the wreck)", 0.0, 0.0, 1.0, 0.05),

@@ -72,9 +72,10 @@ source .venv/bin/activate          # Windows: .venv\Scripts\activate
 python server.py
 ```
 
-To see accidents, choose the obstacle type `nervous_crossing` or `traffic_light`, raise the
-driver distraction slider above 0 (0.05 to 0.1 for a demonstration), and press **Reset**.
-Crashes need a queue to run into, so there are almost none on an open road.
+To see accidents, raise the driver distraction slider above 0 and press **Reset**: 0.03 to 0.1
+for a demonstration, 0.001 to 0.005 if crashes should be occasional. A distracted driver hits
+whatever is standing in the way, or runs into the back of a slower vehicle that is still moving,
+so crashes happen on an open road as well as in queues.
 
 From Python (no browser):
 

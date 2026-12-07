@@ -70,3 +70,4 @@ changes as of 7th dec (combined branch):
 3. new rule (forced_shift): vehicles stuck behind a fixed obstacle or a wreck close up to it and pull out even with a queue behind them. without it a fixed obstacle stops the whole road for ever in the heterogeneous model
 4. pedestrians turn up on a stretch of kerb (default 60 m) instead of anywhere on the road
 5. docs/model_explained.pdf explains the whole model without code
+6. rear-end crashes with moving vehicles (`rear_end`, default on): a distracted driver who does not brake now also runs into a leader that is still moving, if the leader does not pull away far enough in that second. before, only stationary things could be hit.

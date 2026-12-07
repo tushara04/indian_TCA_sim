@@ -59,7 +59,11 @@ across it); one step is one second. The full explanation, with pictures and meas
   probability `distraction` and does not brake. If they were doing at least `crash_speed`
   cells/s and something solid (another vehicle, a fixed obstacle, a nervous crowd, an accident
   cell) is within this step's reach, they hit it. Red lights and single pedestrians are not hit.
-- A driver only really hit a vehicle if it is still standing there after everybody has moved.
+- A vehicle that is standing still is hit where it stands. If the vehicle ahead moved on in the
+  same step, the distracted driver keeps going too, for the distance they would have covered on
+  a free road, and rear-ends it only if that carries them into its new position (`rear_end`,
+  default on; `model.rear_end_crashes` counts these). A leader that pulls away fast enough is
+  not hit. Switch `rear_end` off to get crashes with stationary things only.
 - Involved vehicles stop dead (dark red). Pedestrians hit are taken off the road when it clears.
 - A blocked zone (orange) forms round every wreck: `accident_reach` sub-lanes to each side and
   3 cells (1.5 m) per unit of reach in front and behind. Cells occupied at that moment get

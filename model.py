@@ -104,6 +104,7 @@ class VehicleAgent(Agent):
         self._next_pos = None
         self.accident = None            # the Accident this vehicle is stuck in (None = free to drive)
         self.crashed_into = None        # set during a step if the driver failed to stop
+        self.overrun = 0                # cells a distracted driver still meant to travel
 
     @property
     def lanes(self):
@@ -238,6 +239,7 @@ class VehicleAgent(Agent):
                     p_crash *= m.pileup_factor
                 if p_crash > 0 and self.random.random() < p_crash:
                     self.crashed_into = target
+                    self.overrun = v_free - gap             # how much further they meant to go
                     self.speed = gap                        # drives right up to it and stops there
                     self._next_pos = ((x + gap) % m.width, y)
                     return
@@ -426,6 +428,7 @@ class NaSchTraffic(Model):
                  # --- accidents (work with every obstacle type) ---
                  distraction=0.0,     # chance per step that a driver does not brake
                  crash_speed=10,      # a distracted driver only crashes if they were doing at least this (cells/s; 10 = 18 km/h)
+                 rear_end=True,       # a distracted driver can also run into a leader that is still moving
                  accident_duration=60,  # steps until a crash site clears
                  accident_reach=1,    # blocked sub-lanes to each side of a wreck (and 3 cells per unit along the road)
                  pileup_factor=0.0,   # 0 = nobody drives into a visible wreck; 1 = same chance as anything
@@ -516,6 +519,8 @@ class NaSchTraffic(Model):
         # accidents
         self.distraction = distraction
         self.crash_speed = crash_speed
+        self.rear_end = rear_end
+        self.rear_end_crashes = 0       # crashes into a vehicle that was still moving
         self.accident_duration = accident_duration
         self.accident_reach = accident_reach
         self.pileup_factor = pileup_factor
@@ -529,6 +534,7 @@ class NaSchTraffic(Model):
                              "Flow": "flow",
                              "Occupancy": "occupancy",
                              "Collisions": "collisions",
+                             "Rear_End_Crashes": "rear_end_crashes",
                              "Active_Accidents": lambda m: len(m.accidents),
                              "Peds_Waiting": lambda m: m.waiting_now(),
                              "Peds_Crossed": "peds_crossed",
@@ -841,6 +847,36 @@ class NaSchTraffic(Model):
                         self.group_sizes.append(n)
 
     # ---------- accidents ----------
+    def chase(self, veh):
+        """The vehicle a distracted driver was closing in on has driven on. The driver did not
+        brake, so they carry on for the rest of the distance they meant to cover this second.
+        If that takes them into the back of a vehicle (which has already made its own move),
+        they stop against it and that vehicle is returned as the one they hit; otherwise None.
+        A red line, a pedestrian or a crash site in the way is seen and not hit."""
+        x, y = veh.pos
+        gap, _ = self.scan_ahead(x, veh.lanes, veh.overrun + 1)
+        if self.light_state == "red":
+            to_line = (self.light_x - x) % self.width
+            if 1 <= to_line <= gap + 1:
+                gap = to_line - 1                    # never pushed over a red stop line
+                hit = None
+            else:
+                hit = True
+        else:
+            hit = True
+        if gap >= veh.overrun:                       # the leader got away: no contact
+            gap, hit = veh.overrun, None
+        things = self.things_ahead(x, veh.lanes, gap) if hit else []
+        target = None
+        if things and all(t[0] == "vehicle" and t[1].accident is None for t in things):
+            target = things[0]
+        if gap > 0:                                  # roll forward to where they end up
+            self.clear(veh)
+            veh.pos = ((x + gap) % self.width, y)
+            self.stamp(veh)
+            veh.speed += gap
+        return target
+
     def register_crash(self, veh, target):
         kind, obj = target
         acc, group = None, None
@@ -918,9 +954,16 @@ class NaSchTraffic(Model):
 
         # 3. now that everybody has moved, build the accident sites. A driver only really hit
         #    something if it is still there: a vehicle that drove off was never struck.
+        #    If the vehicle ahead did move, the distracted driver keeps going as well and
+        #    rear-ends it only if they would overrun its new position (rear_end).
         for veh, target in self.pending_crashes:
-            if target[0] == "vehicle" and target[1].speed > 0:
+            if veh.accident is not None:             # struck by somebody else a moment ago
                 continue
+            if target[0] == "vehicle" and target[1].speed > 0:
+                target = self.chase(veh) if self.rear_end else None
+                if target is None:
+                    continue
+                self.rear_end_crashes += 1
             self.register_crash(veh, target)
 
         self._measure()
